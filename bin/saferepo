@@ -6,8 +6,8 @@
 #   saferepo list            show everything you've vetted + how to launch it
 #   saferepo scan <url|path> scan only, record nothing
 #
-# SCOPE: the dependency-malware scan (GuardDog) is npm-only. Python/Go/Rust/Ruby
-# get the curl|wget-to-shell + secret/vuln checks but NO malicious-package scan.
+# SCOPE: the dependency-malware scan (GuardDog) covers npm, Python, Go, Rust and
+# Ruby, in every subfolder. Anything it could not scan means the repo doesn't pass.
 # "Passed triage" means "no known red flags", NOT "proven safe" — build & run it
 # in `sandbox` first; the sandbox stays the real control. Re-run `add` after updates.
 set -euo pipefail
@@ -25,13 +25,13 @@ NODE="node@sha256:8a34c4ab3ea2c5cd194f07e317b2a8f09461d3c8b05c4e34c8ccd56d56024c
 # skips with no key / no flags, or if SAFEREPO_NO_AI=1.
 ai_triage() {
   [ "${SAFEREPO_NO_AI:-0}" = "1" ] && return 0
-  local gd="$1" pkgs
-  pkgs="$(grep -iE 'Scanning .+, found [0-9]+ risk' "$gd" 2>/dev/null | sed -E 's/.*Scanning (.+), found.*/\1/' | tr ',' '\n' | sed 's/^ *//' | sort -u | paste -sd', ' - || true)"
+  local pkgs
+  pkgs="$(paste -sd, "$1" 2>/dev/null || true)"
   [ -z "$pkgs" ] && return 0
   local key="${DEEPSEEK_API_KEY:-}"
   [ -z "$key" ] && { echo "  (AI triage skipped — set DEEPSEEK_API_KEY to enable)"; return 0; }
   echo; echo "### AI triage of flagged packages (DeepSeek — advisory, not a verdict) ###"
-  local prompt="A heuristic security scanner flagged these npm packages: ${pkgs}. For EACH package, give one short line: is it a well-known legitimate package (likely a false positive) or genuinely suspicious / a possible typosquat, and why. Be concise. Note that scanners often flag packages that bundle native binaries. End with one line: overall, do these look routine or is anything worth a closer look?"
+  local prompt="A heuristic security scanner flagged these packages: ${pkgs}. For EACH package, give one short line: is it a well-known legitimate package (likely a false positive) or genuinely suspicious / a possible typosquat, and why. Be concise. Note that scanners often flag packages that bundle native binaries. End with one line: overall, do these look routine or is anything worth a closer look?"
   local body
   body="$(python3 -c 'import json,sys;print(json.dumps({"model":"deepseek-v4-flash","messages":[{"role":"user","content":sys.argv[1]}],"max_tokens":700}))' "$prompt")"
   curl -s --max-time 60 https://api.deepseek.com/v1/chat/completions \
@@ -43,25 +43,51 @@ except Exception as e:
     print("  (AI triage unavailable:", e, ")")'
 }
 
-scan_dir() { # $1 = path ; prints findings, returns 1 if a hard malware signal is found
-  local d="$1" bad=0
-  local gdcap; gdcap="$(mktemp)"
+HARDEN=(--rm --cap-drop=ALL --security-opt=no-new-privileges)
+
+helper() { # $1 = repo, $2 = work dir, $3 = depscan.py command
+  docker run "${HARDEN[@]}" --user "$(id -u):$(id -g)" -e PYTHONDONTWRITEBYTECODE=1 --entrypoint python3 \
+    -v "$1":/scan:ro -v "$2":/out -v "$KIT/bin/depscan.py":/depscan.py:ro "$GUARDDOG" -I /depscan.py "$3" </dev/null
+}
+
+run_guarddog() { # $1 = work dir, $2 = a (first pass) | b (retry)
+  local c eco n=0
+  for c in "$1/$2"-*.*; do
+    [ -d "$c" ] || continue
+    eco="${c##*.}"; chmod -R a+rX "$c"
+    # failures are caught by the report, which checks that every package has a result
+    docker run "${HARDEN[@]}" -v "$c":/in:ro "$GUARDDOG" "$eco" verify --output-format json \
+      "/in/$(ls "$c")" >"$c.json" 2>"$c.err" </dev/null &
+    n=$((n + 1)); [ $((n % 3)) != 0 ] || wait
+  done
+  wait
+}
+
+scan_dir() { # $1 = path ; prints findings, returns 1 on a hard malware signal, 2 if a scan was incomplete
+  local d w rc=0 pipe st fetch='(curl|wget)' sh='([^ |]*/)?(env +)?(ba|z|da|k)?sh'
+  d="$(cd "$1" && pwd)"; w="$(mktemp -d)"
   echo "### malicious-package scan (GuardDog) ###"
-  if [ -f "$d/package.json" ]; then
-    docker run --rm -v "$d":/scan:ro "$GUARDDOG" npm verify /scan/package.json 2>&1 | tee "$gdcap" | tail -30
-  else echo "  (no package.json — skipped)"; : > "$gdcap"; fi
-  echo; echo "### vuln + secret scan (Trivy) ###"
-  docker run --rm -v "$d":/scan:ro "$TRIVY" fs --scanners vuln,secret --severity HIGH,CRITICAL /scan 2>&1 | tail -18
+  if helper "$d" "$w" plan; then
+    run_guarddog "$w" a
+    helper "$d" "$w" retry && run_guarddog "$w" b
+    helper "$d" "$w" report || rc=2
+  else echo "  ⚠️  could not read the dependencies"; rc=2; fi
+  echo; echo "### vuln + secret scan (Trivy, HIGH + CRITICAL) ###"
+  if ! { docker run "${HARDEN[@]}" -v "$d":/scan:ro "$TRIVY" fs --quiet --timeout 15m --format json --include-dev-deps \
+      --scanners vuln,secret --severity HIGH,CRITICAL /scan >"$w/trivy.json" 2>"$w/trivy.err" </dev/null \
+      && helper "$d" "$w" trivy; }; then
+    echo "  ⚠️  Trivy failed:"; tail -5 "$w/trivy.err"; rc=2
+  fi
   echo; echo "### high-confidence malware check (remote script piped to shell) ###"
-  local pipe
-  pipe="$(grep -rnE '(curl|wget)[^|]*\|[[:space:]]*(ba)?sh' "$d" \
-    --include='*.js' --include='*.ts' --include='*.mjs' --include='*.sh' --include='*.json' \
-    --include='*.py' --include='*.rb' --include='*.yml' --include='*.yaml' --include='Makefile' 2>/dev/null \
-    | grep -v node_modules | head || true)"
-  if [ -n "$pipe" ]; then echo "  ⛔ FOUND:"; echo "$pipe"; bad=1; else echo "  none"; fi
-  ai_triage "$gdcap"
-  rm -f "$gdcap"
-  return $bad
+  st=0
+  pipe="$(LC_ALL=C grep -rnaE "$fetch[^|]*\|[[:space:]]*(sudo +([-][^ ]+ +)*)?$sh([^[:alnum:]_-]|$)|$sh +(-c +[\"']?\\\$\(|<\()$fetch|eval +[\"']?\\\$\($fetch" "$d" \
+    --exclude-dir=.git --exclude='*.md' --exclude='*.rst' --exclude='*.txt' 2>"$w/grep.err")" || st=$?
+  if [ -n "$pipe" ]; then echo "  ⛔ FOUND:"; printf '%s\n' "$pipe" | cut -c1-300 | cat -v | sed -n 1,20p; rc=1
+  elif [ "$st" -gt 1 ]; then echo "  ⚠️  some files could not be read:"; head -5 "$w/grep.err"; [ "$rc" = 1 ] || rc=2
+  else echo "  none"; fi
+  ai_triage "$w/flagged.txt"
+  rm -rf "$w"
+  return $rc
 }
 
 case "${1:-help}" in
@@ -75,11 +101,14 @@ case "${1:-help}" in
       docker run --rm -v "$REPOS":/out -w /out "$NODE" git clone --depth 1 "$URL" "$NAME"
     fi
     echo "==================== SCAN: $NAME ===================="
-    if scan_dir "$DEST"; then
+    rc=0; scan_dir "$DEST" || rc=$?
+    # an earlier pass says nothing about this scan
+    if [ -f "$REG" ]; then { grep -vF "| $NAME |" "$REG" || true; } > "$REG.tmp"; mv "$REG.tmp" "$REG"; fi
+    if [ "$rc" = 0 ]; then
       COMMIT="$(git -C "$DEST" rev-parse --short HEAD 2>/dev/null || echo '?')"
       [ -f "$REG" ] || printf '# Repos that passed triage (NOT a safety guarantee)\n\n| name | url | commit | triaged | path |\n|---|---|---|---|---|\n' > "$REG"
-      grep -qF "| $NAME |" "$REG" 2>/dev/null || echo "| $NAME | $URL | $COMMIT | $(date +%Y-%m-%d) | $DEST |" >> "$REG"
-      echo; echo "✅ $NAME — PASSED TRIAGE (no malware signals in an npm-focused scan)."
+      echo "| $NAME | $URL | $COMMIT | $(date +%Y-%m-%d) | $DEST |" >> "$REG"
+      echo; echo "✅ $NAME — PASSED TRIAGE (no high-confidence malware signals; review anything flagged above)."
       echo "   This is a filter, not proof. Build with install-scripts OFF, inside the sandbox:"
       if [ -f "$DEST/package.json" ]; then
         echo "     sandbox $DEST            # isolated shell; then inside:"
@@ -89,6 +118,10 @@ case "${1:-help}" in
       fi
       echo "   Only run it natively once you've built it and are satisfied (GUI apps: separate macOS user)."
       echo "   Recorded. See everything triaged:   saferepo list"
+    elif [ "$rc" = 2 ]; then
+      echo; echo "⚠️  $NAME — NOT PASSED: parts of it could not be scanned (see above). NOT recorded."
+      echo "   If it was a network problem, run it again. Otherwise check those parts by hand."
+      exit 2
     else
       echo; echo "⛔ $NAME — high-confidence malware signal. NOT recorded. Do not run it."
       echo "   Inspect only in isolation:   sandbox $DEST"
@@ -97,10 +130,10 @@ case "${1:-help}" in
     ;;
   scan)
     T="${2:?usage: saferepo scan <git-url|path>}"
-    if [ -d "$T" ]; then scan_dir "$T" || true
+    if [ -d "$T" ]; then scan_dir "$T"
     else
       W="$(mktemp -d)"; docker run --rm -v "$W":/out -w /out "$NODE" git clone --depth 1 "$T" repo
-      scan_dir "$W/repo" || true
+      scan_dir "$W/repo"
     fi
     ;;
   list)

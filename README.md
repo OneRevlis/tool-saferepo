@@ -27,7 +27,7 @@ saferepo add https://github.com/some/repo
 saferepo list      # everything you've triaged + where it lives
 ```
 Clones it inside a container (never host git) and checks:
-1. **GuardDog** (Datadog) — *malicious* npm dependencies: typosquats, exfil,
+1. **GuardDog** (Datadog) — *malicious* npm, Python, Go, Rust and Ruby dependencies: typosquats, exfil,
    bundled binaries, install-time payloads
 2. **Trivy** — known CVEs + leaked secrets
 3. **curl|wget → shell** in the repo's own source (the one hard block)
@@ -47,9 +47,12 @@ Passing = **"no known red flags"**, NOT proof. It tells you to build & run in
 `sandbox` (install-scripts off), and records the repo + commit so you don't re-vet
 every launch. A `curl|bash` in the source → refuses to record.
 
-> **Scope:** the malicious-package scan is **npm-only**. Python/Go/Rust get the
-> shell + secret/vuln checks but no dependency-malware scan — treat those extra
-> carefully.
+> **Scope:** the malicious-package scan reads the manifests and lockfiles in every
+> subfolder, indirect dependencies included where there is a lockfile. If any package
+> can't be scanned (not on the registry, git/URL source, network failure), the repo
+> **does not pass**. Flagged packages are warnings: read them. PHP, Java, .NET, Swift,
+> Dart and Conda dependencies have no malware scan, and the repo's own code is only
+> checked for secrets and `curl|bash`.
 
 ### `sandbox <path> [--net|--watch]` — run it isolated (dynamic analysis)
 Safe by default: **network OFF**, runs as **non-root**, host repo mounted
